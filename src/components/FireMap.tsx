@@ -1,117 +1,182 @@
-import { useState, useEffect } from 'react';
-import { MapContainer, TileLayer, CircleMarker, Popup, useMap, ZoomControl } from 'react-leaflet';
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { Globe2, Flame } from 'lucide-react';
 import type { FireEvent } from '@/services/apiTypes';
 import { useFireData } from '@/hooks/useFireData';
-import 'leaflet/dist/leaflet.css';
 
-const intensityRadius: Record<string, number> = { extreme: 14, high: 11, medium: 8, low: 6 };
-const intensityColor: Record<string, string> = { extreme: '#dc2626', high: '#ea580c', medium: '#f59e0b', low: '#65a30d' };
+const EarthGlobeCanvas = lazy(() => import('./EarthGlobeCanvas'));
 
-const tileOptions = {
-  satellite: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'Tiles &copy; Esri',
-    labelsUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
-  },
-  street: {
-    url: 'https://cartodb-basemaps-a.global.ssl.fastly.net/light_all/{z}/{x}/{y}.png',
-    attribution: '&copy; CartoDB',
-    labelsUrl: null,
-  },
-  terrain: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'Tiles &copy; Esri',
-    labelsUrl: null,
-  },
+interface Props {
+  onFireSelect: (f: FireEvent) => void;
+}
+
+const FALLBACK_INTENSITY_COLOR: Record<string, string> = {
+  extreme: '#ef4444',
+  high: '#f97316',
+  medium: '#f59e0b',
+  low: '#eab308',
 };
 
-type MapStyle = keyof typeof tileOptions;
+function isWebGLAvailable(): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    const canvas = document.createElement('canvas');
+    const gl =
+      canvas.getContext('webgl2') ||
+      canvas.getContext('webgl') ||
+      canvas.getContext('experimental-webgl');
+    return Boolean(gl);
+  } catch {
+    return false;
+  }
+}
 
-interface Props { onFireSelect: (f: FireEvent) => void; }
+interface BoundaryProps {
+  fallback: ReactNode;
+  children: ReactNode;
+}
 
-const FitBounds = () => {
-  const map = useMap();
-  useEffect(() => { map.setView([20, 0], 2); }, [map]);
-  return null;
-};
+interface BoundaryState {
+  hasError: boolean;
+}
 
-const CustomZoom = () => {
-  const map = useMap();
+class GlobeErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+  state: BoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): BoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.warn('[FireMap] 3D globe encountered a rendering error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+const GlobeFallback = ({
+  fires,
+  onFireSelect,
+  reason,
+}: {
+  fires: FireEvent[];
+  onFireSelect: (f: FireEvent) => void;
+  reason: string;
+}) => {
+  const topFires = [...fires]
+    .sort((a, b) => b.frp - a.frp)
+    .slice(0, 8);
+
   return (
-    <div style={{ position: 'absolute', bottom: 80, right: 16, zIndex: 1000, display: 'flex', flexDirection: 'column', gap: 2, borderRadius: 8, overflow: 'hidden', boxShadow: '0 4px 12px rgba(0,0,0,0.3)' }}>
-      {[{ label: '+', fn: () => map.zoomIn() }, { label: '−', fn: () => map.zoomOut() }].map(({ label, fn }) => (
-        <button
-          key={label}
-          onClick={fn}
-          className="hover:bg-primary hover:text-primary-foreground"
-          style={{
-            width: 40, height: 40, display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontSize: 20, fontWeight: 300, cursor: 'pointer', border: 'none',
-            background: 'hsl(var(--card))', color: 'hsl(var(--primary))',
-            transition: 'background 200ms ease, color 200ms ease',
-          }}
-        >
-          {label}
-        </button>
-      ))}
+    <div
+      className="w-full rounded-xl border border-white/10 p-6 flex flex-col justify-between gap-5 overflow-hidden"
+      style={{
+        minHeight: 460,
+        background:
+          'radial-gradient(ellipse at 50% 35%, #081529 0%, #030812 65%, #010207 100%)',
+      }}
+    >
+      <div className="flex items-start gap-3">
+        <div className="p-2.5 rounded-xl bg-sky-500/15 border border-sky-400/20 text-sky-300 shrink-0">
+          <Globe2 className="w-5 h-5" />
+        </div>
+        <div>
+          <h3 className="text-sm sm:text-base font-heading font-semibold text-white">
+            3D Earth Visualization Unavailable
+          </h3>
+          <p className="text-xs text-slate-300/80 mt-1 max-w-xl leading-relaxed">
+            {reason} All {fires.length} active fire clusters remain accessible below — select any event to open the full incident panel.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {topFires.map((fire) => (
+          <button
+            key={fire.id}
+            type="button"
+            onClick={() => onFireSelect(fire)}
+            className="text-left rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 p-3 transition-colors"
+          >
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-medium text-white truncate">
+                {fire.countryFlag} {fire.locationLabel ?? fire.country}
+              </span>
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: FALLBACK_INTENSITY_COLOR[fire.intensity] }}
+              />
+            </div>
+            <p className="text-[11px] font-mono text-amber-300 flex items-center gap-1">
+              <Flame className="w-3 h-3" />
+              {fire.frp.toLocaleString()} MW · {fire.areaBurned.toLocaleString()} ha
+            </p>
+            <p className="text-[10px] font-mono text-slate-400 mt-1">
+              Bio Score: {fire.biodiversityScore}/100
+            </p>
+          </button>
+        ))}
+      </div>
     </div>
   );
 };
 
-const FireMap = ({ onFireSelect }: Props) => {
-  const [mapStyle, setMapStyle] = useState<MapStyle>('satellite');
-  const tile = tileOptions[mapStyle];
-  const { data: fireEvents = [], isLoading } = useFireData();
+const GlobeLoadingSkeleton = () => (
+  <div
+    className="w-full flex flex-col items-center justify-center rounded-xl border border-white/10 gap-4"
+    style={{
+      height: 'clamp(460px, 72vh, 760px)',
+      background:
+        'radial-gradient(ellipse at 50% 44%, #071429 0%, #030812 58%, #010207 100%)',
+    }}
+  >
+    <div className="relative w-14 h-14">
+      <div className="absolute inset-0 rounded-full border border-sky-400/20" />
+      <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-sky-400 animate-spin" />
+    </div>
+    <p className="text-xs font-mono uppercase tracking-widest text-slate-300/80">
+      Loading 3D Earth Globe…
+    </p>
+  </div>
+);
 
-  const styleButtons: { key: MapStyle; label: string }[] = [
-    { key: 'satellite', label: 'Satellite' },
-    { key: 'street', label: 'Street' },
-    { key: 'terrain', label: 'Terrain' },
-  ];
+const FireMap = ({ onFireSelect }: Props) => {
+  const { data: fireEvents = [], isLoading } = useFireData();
+  const [webglSupported, setWebglSupported] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    setWebglSupported(isWebGLAvailable());
+  }, []);
+
+  const fallback = (
+    <GlobeFallback
+      fires={fireEvents}
+      onFireSelect={onFireSelect}
+      reason="WebGL is disabled or unsupported in this browser."
+    />
+  );
 
   return (
-    <section id="fire-map" className="mb-4">
-      {/* Map style toggle */}
-      <div className="flex gap-1 mb-2">
-        {styleButtons.map(({ key, label }) => (
-          <button
-            key={key}
-            onClick={() => setMapStyle(key)}
-            className="text-xs font-medium px-3 py-1.5 rounded-full transition-colors duration-200"
-            style={{
-              background: mapStyle === key ? 'hsl(var(--primary))' : 'hsl(var(--card))',
-              color: mapStyle === key ? 'hsl(var(--primary-foreground))' : 'hsl(var(--muted-foreground))',
-              border: `1px solid ${mapStyle === key ? 'hsl(var(--primary))' : 'hsl(var(--border))'}`,
-            }}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="glass-card overflow-hidden" style={{ height: '65vh', position: 'relative', zIndex: 0 }}>
-        <MapContainer center={[20, 0]} zoom={2} minZoom={2} zoomControl={false} style={{ height: '100%', width: '100%' }} scrollWheelZoom={true}>
-          <TileLayer key={`${mapStyle}-base`} url={tile.url} attribution={tile.attribution} maxZoom={19} />
-          {tile.labelsUrl && (
-            <TileLayer key={`${mapStyle}-labels`} url={tile.labelsUrl} maxZoom={19} opacity={0.8} />
-          )}
-          <FitBounds />
-          <CustomZoom />
-          {fireEvents.map(f => (
-            <CircleMarker key={f.id} center={f.coordinates} radius={intensityRadius[f.intensity]}
-              pathOptions={{ color: intensityColor[f.intensity], fillColor: intensityColor[f.intensity], fillOpacity: 0.6, weight: 2 }}
-              eventHandlers={{ click: () => onFireSelect(f) }}>
-              <Popup>
-                <div className="text-xs font-body">
-                  <p className="font-bold">{f.countryFlag} {f.name}</p>
-                  <p>FRP: {f.frp} MW • {f.areaBurned.toLocaleString()} ha</p>
-                  <p>Bio Score: {f.biodiversityScore}/100</p>
-                </div>
-              </Popup>
-            </CircleMarker>
-          ))}
-        </MapContainer>
-      </div>
+    <section id="fire-map" className="mb-6">
+      {webglSupported === null ? (
+        <GlobeLoadingSkeleton />
+      ) : !webglSupported ? (
+        fallback
+      ) : (
+        <GlobeErrorBoundary fallback={fallback}>
+          <Suspense fallback={<GlobeLoadingSkeleton />}>
+            <EarthGlobeCanvas
+              fires={fireEvents}
+              onFireSelect={onFireSelect}
+              isLoading={isLoading}
+            />
+          </Suspense>
+        </GlobeErrorBoundary>
+      )}
     </section>
   );
 };
