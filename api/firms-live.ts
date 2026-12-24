@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { checkRateLimit, getClientIp, setSecurityHeaders } from './_utils';
+import { checkRateLimit, getClientIp, setSecurityHeaders } from './_utils.js';
 
 const RATE_LIMIT_MAX = 20;
 const RATE_LIMIT_WINDOW_MS = 60_000;

@@ -22,12 +22,20 @@ export async function fetchActiveFires(): Promise<FireEvent[]> {
   const body = await res.text();
 
   if (!res.ok) {
+    let errorMessage = '';
     try {
-      const json = JSON.parse(body) as { error?: string };
-      throw new Error(`[FIRMS] Proxy error ${res.status}: ${json.error ?? 'Unavailable'}`);
+      const json = JSON.parse(body) as { error?: unknown };
+      if (typeof json.error === 'string' && json.error.trim()) {
+        errorMessage = json.error.trim().slice(0, 200);
+      }
     } catch {
-      throw new Error(`[FIRMS] HTTP ${res.status}: Failed to fetch wildfire data`);
+      // Non-JSON response (e.g. platform 500 text/plain error)
     }
+
+    if (errorMessage) {
+      throw new Error(`[FIRMS] HTTP ${res.status}: ${errorMessage}`);
+    }
+    throw new Error(`[FIRMS] HTTP ${res.status}: Failed to fetch wildfire data`);
   }
 
   // Detect HTML (unexpected error page from upstream/proxy)
