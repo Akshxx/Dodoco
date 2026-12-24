@@ -301,7 +301,7 @@ type FilterTab = 'ALL' | RiskLevel;
 
 export default function PredictPage() {
   const { data: fires = [], isLoading, dataUpdatedAt } = useFireData() as any;
-  const isLive = !!(import.meta.env.VITE_FIRMS_MAP_KEY);
+  const isLive = fires.length > 0 && String(fires[0]?.id ?? '').startsWith('firms-');
 
   // Shell state for Navbar (mirrors Index.tsx pattern)
   const [authModal, setAuthModal] = useState<{ open: boolean; mode: 'login' | 'signup' }>({ open: false, mode: 'login' });

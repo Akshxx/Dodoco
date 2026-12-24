@@ -1,6 +1,3 @@
-const API_KEY = import.meta.env.VITE_OPENWEATHER_API_KEY;
-const BASE_URL = 'https://api.openweathermap.org/data/2.5/weather';
-
 export interface WeatherData {
   windSpeed: number;    // in m/s
   windDeg: number;      // in degrees
@@ -8,26 +5,33 @@ export interface WeatherData {
   humidity: number;     // in %
 }
 
-export const fetchWeatherForCoords = async (lat: number, lon: number): Promise<WeatherData> => {
-  if (!API_KEY) {
-    // Realistic fallback values for a fire zone
-    return { windSpeed: 5, windDeg: 45, temperature: 32, humidity: 35 };
-  }
+const FALLBACK_WEATHER: WeatherData = {
+  windSpeed: 5,
+  windDeg: 45,
+  temperature: 32,
+  humidity: 35,
+};
 
+/**
+ * Fetches weather data via the server-side /api/weather endpoint.
+ * The OPENWEATHER_API_KEY is stored exclusively on the server.
+ */
+export const fetchWeatherForCoords = async (lat: number, lon: number): Promise<WeatherData> => {
   try {
-    const url = `${BASE_URL}?lat=${lat}&lon=${lon}&appid=${API_KEY}&units=metric`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Weather API error: ${response.status}`);
-    
-    const data = await response.json();
+    const response = await fetch(
+      `/api/weather?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`,
+      { signal: AbortSignal.timeout(6_000) }
+    );
+    if (!response.ok) return FALLBACK_WEATHER;
+
+    const data = (await response.json()) as Partial<WeatherData>;
     return {
-      windSpeed: data.wind?.speed ?? 5,
-      windDeg:   data.wind?.deg   ?? 45,
-      temperature: data.main?.temp     ?? 32,
-      humidity:    data.main?.humidity ?? 35,
+      windSpeed: Number.isFinite(data.windSpeed) ? data.windSpeed! : FALLBACK_WEATHER.windSpeed,
+      windDeg: Number.isFinite(data.windDeg) ? data.windDeg! : FALLBACK_WEATHER.windDeg,
+      temperature: Number.isFinite(data.temperature) ? data.temperature! : FALLBACK_WEATHER.temperature,
+      humidity: Number.isFinite(data.humidity) ? data.humidity! : FALLBACK_WEATHER.humidity,
     };
-  } catch (error) {
-    console.error('Error fetching weather data:', error);
-    return { windSpeed: 5, windDeg: 45, temperature: 32, humidity: 35 };
+  } catch {
+    return FALLBACK_WEATHER;
   }
 };

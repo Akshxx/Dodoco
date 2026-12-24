@@ -1,55 +1,38 @@
 import type { FIRMSRecord, FireEvent, Intensity } from './apiTypes';
 import { computeBiodiversityScore } from './biodiversityScore';
 
-const FIRMS_KEY = import.meta.env.VITE_FIRMS_MAP_KEY as string;
-
 /**
- * Fetches live NASA FIRMS fire data.
- *
- * In development:  calls /firms-live?key=...  → Vite middleware (vite-firms-plugin.mjs)
- *                  fetches from NASA via Node.js, bypassing CORS entirely.
- *
- * In production:   calls /firms-live?key=...  → must be handled by your server/CDN:
- *                  - Vercel:  vercel.json rewrites (included)
- *                  - Netlify: public/_redirects (included)
- *                  - Other:   set up a reverse proxy to firms.modaps.eosdis.nasa.gov
+ * Fetches live NASA FIRMS fire data through the server-side /api/firms-live endpoint.
+ * The FIRMS API key is stored exclusively on the server (FIRMS_MAP_KEY) and is
+ * never exposed in browser code, URLs, or logs.
  */
 export async function fetchActiveFires(): Promise<FireEvent[]> {
-  if (!FIRMS_KEY) {
-    throw new Error('VITE_FIRMS_MAP_KEY is not set in your .env file');
-  }
-
-  const proxyUrl = `/firms-live?key=${encodeURIComponent(FIRMS_KEY)}&source=VIIRS_SNPP_NRT&area=world&days=1`;
-
-  console.info('[FIRMS] Fetching:', proxyUrl);
+  const proxyUrl = '/api/firms-live';
 
   let res: Response;
   try {
     res = await fetch(proxyUrl, {
       signal: AbortSignal.timeout(30_000),
     });
-  } catch (err: any) {
-    throw new Error(`[FIRMS] Network error: ${err?.message ?? String(err)}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`[FIRMS] Network error: ${msg}`);
   }
 
   const body = await res.text();
 
   if (!res.ok) {
-    // Try to parse JSON error from proxy
     try {
-      const json = JSON.parse(body);
-      throw new Error(`[FIRMS] Proxy error ${res.status}: ${json.error}`);
+      const json = JSON.parse(body) as { error?: string };
+      throw new Error(`[FIRMS] Proxy error ${res.status}: ${json.error ?? 'Unavailable'}`);
     } catch {
-      throw new Error(`[FIRMS] HTTP ${res.status}: ${body.slice(0, 300)}`);
+      throw new Error(`[FIRMS] HTTP ${res.status}: Failed to fetch wildfire data`);
     }
   }
 
-  // Detect HTML (login redirect or error page from NASA)
+  // Detect HTML (unexpected error page from upstream/proxy)
   if (body.trim().startsWith('<')) {
-    throw new Error(
-      '[FIRMS] Got HTML from NASA — your API key may be invalid or expired. ' +
-      'Check it at: https://firms.modaps.eosdis.nasa.gov/api/'
-    );
+    throw new Error('[FIRMS] Received unexpected HTML response from /api/firms-live');
   }
 
   const records = parseCSV(body);

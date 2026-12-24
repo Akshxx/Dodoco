@@ -1,11 +1,7 @@
 {
   "rewrites": [
     {
-      "source": "/firms-live",
-      "destination": "https://firms.modaps.eosdis.nasa.gov/api/area/csv/:key/:source/:area/:days"
-    },
-    {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]
