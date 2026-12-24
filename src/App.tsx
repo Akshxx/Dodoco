@@ -7,7 +7,6 @@ import { ThemeProvider } from "@/contexts/ThemeContext";
 import { AuthProvider } from "@/contexts/AuthContext";
 import Index from "./pages/Index.tsx";
 import SDGPage from "./pages/SDGPage.tsx";
-import FlameSensorPage from "./pages/FlameSensorPage.tsx";
 import NotFound from "./pages/NotFound.tsx";
 import PredictPage from "./pages/PredictPage.tsx";
 
@@ -24,7 +23,6 @@ const App = () => (
             <Routes>
               <Route path="/" element={<Index />} />
               <Route path="/sdg" element={<SDGPage />} />
-              <Route path="/flame-sensor" element={<FlameSensorPage />} />
               <Route path="/predict" element={<PredictPage />} />
               <Route path="*" element={<NotFound />} />
             </Routes>

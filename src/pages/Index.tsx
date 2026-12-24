@@ -13,7 +13,6 @@ import GlobalStatsSection from '@/components/GlobalStatsSection';
 import SpeciesCarousel from '@/components/SpeciesCarousel';
 import IntelligenceFeed from '@/components/IntelligenceFeed';
 import SDGTracker from '@/components/SDGTracker';
-import AlertSubscription from '@/components/AlertSubscription';
 import MarketSection from '@/components/MarketSection';
 import AboutSection from '@/components/AboutSection';
 import HowItWorks from '@/components/HowItWorks';
@@ -70,7 +69,6 @@ const Index = () => {
           <MarketSection />
           <HowItWorks />
           <section id="reports"><ResearchArticles /></section>
-          <AlertSubscription />
           <PartnerLogos />
           <FAQ />
           <section id="about"><AboutSection /></section>
