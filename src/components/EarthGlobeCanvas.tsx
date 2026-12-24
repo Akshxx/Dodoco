@@ -88,311 +88,300 @@ function createStarSpriteTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Rasterizes active fire detections into a multi-channel equirectangular
- * spherical thermal field texture (RGBA8, 2048x1024).
- *
- * Uses true cosine-corrected angular distance + antimeridian wrapping so
- * dense wildfire clusters naturally merge into shared irregular thermal
- * regions while isolated detections stay crisp and distinguishable.
- *
- * Channels:
- *   R = broad thermal plume density (softly saturated sum)
- *   G = tight radiant hotspot core density (softly saturated sum)
- *   B = active pulse mask (only high/extreme hotspots)
- *   A = max local single-fire severity
- *
- * Runs once per fire dataset update (off the render loop). Handles thousands
- * of fire points efficiently via clamped local bounding boxes.
+ * Great-circle angular distance (in degrees) between two lat/lng points.
+ * Correctly handles longitude wrapping across the antimeridian (±180°).
  */
-function buildThermalFieldTexture(fires: FireEvent[]): THREE.DataTexture {
-  const W = 2048;
-  const H = 1024;
-  const totalPixels = W * H;
+function greatCircleDeg(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = Math.PI / 180;
+  const p1 = lat1 * toRad;
+  const p2 = lat2 * toRad;
+  let dLng = lng2 - lng1;
+  if (dLng > 180) dLng -= 360;
+  else if (dLng < -180) dLng += 360;
+  const dp = (lat2 - lat1) * toRad;
+  const dl = dLng * toRad;
+  const a =
+    Math.sin(dp * 0.5) * Math.sin(dp * 0.5) +
+    Math.cos(p1) * Math.cos(p2) * Math.sin(dl * 0.5) * Math.sin(dl * 0.5);
+  return (2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))) / toRad;
+}
 
-  const plumeAcc = new Float32Array(totalPixels);
-  const coreAcc = new Float32Array(totalPixels);
-  const pulseAcc = new Float32Array(totalPixels);
-  const peakAcc = new Float32Array(totalPixels);
-
-  // Dynamically tighten spread radius slightly for very large datasets (1000+ pts)
-  // so continents remain legible and build time stays fast.
-  const densityDamp = fires.length > 800 ? Math.max(0.55, 1 - (fires.length - 800) / 5000) : 1.0;
-
-  const pxPerDegX = W / 360;
-  const pxPerDegY = H / 180;
-
-  for (let i = 0; i < fires.length; i++) {
-    const fire = fires[i];
-    const lat = fire.coordinates[0];
-    const lng = fire.coordinates[1];
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-
-    const style = INTENSITY_STYLE[fire.intensity];
-    const frp = Math.max(fire.frp, 1);
-    const frpNorm = Math.min(Math.log1p(frp) / Math.log1p(9000), 1.0); // 0..1
-
-    // Broad plume sigma (degrees) & tight core sigma (degrees)
-    const sigmaPlumeDeg = (0.95 + frpNorm * 1.45) * densityDamp;
-    const sigmaCoreDeg = (0.26 + frpNorm * 0.34) * densityDamp;
-    const cutoffDeg = sigmaPlumeDeg * 3.4;
-
-    // Weight contributions from real FRP + severity
-    const plumeWeight = (0.24 + frpNorm * 0.72) * (0.65 + style.severity * 0.35);
-    const coreWeight = (0.35 + frpNorm * 0.95) * (0.6 + style.severity * 0.55);
-
-    const inv2PlumeSq = 1 / (2 * sigmaPlumeDeg * sigmaPlumeDeg);
-    const inv2CoreSq = 1 / (2 * sigmaCoreDeg * sigmaCoreDeg);
-    const cutoffSq = cutoffDeg * cutoffDeg;
-
-    const cosLat = Math.max(Math.cos((lat * Math.PI) / 180), 0.12);
-    const lngCutoffDeg = Math.min(180, cutoffDeg / cosLat);
-
-    // Clamp latitude bounds (row 0 = -90°, row H-1 = +90°; flipY=false)
-    const yMin = Math.max(0, Math.floor((lat - cutoffDeg + 90) * pxPerDegY));
-    const yMax = Math.min(H - 1, Math.ceil((lat + cutoffDeg + 90) * pxPerDegY));
-    const xStart = Math.floor((lng - lngCutoffDeg + 180) * pxPerDegX);
-    const xEnd = Math.ceil((lng + lngCutoffDeg + 180) * pxPerDegX);
-
-    for (let y = yMin; y <= yMax; y++) {
-      const pixLat = (y + 0.5) / pxPerDegY - 90;
-      const dLat = pixLat - lat;
-      const dLatSq = dLat * dLat;
-      if (dLatSq > cutoffSq) continue;
-
-      const rowCos = Math.max(Math.cos((pixLat * Math.PI) / 180), 0.12);
-      const rowOffset = y * W;
-
-      for (let xRaw = xStart; xRaw <= xEnd; xRaw++) {
-        // Seamless antimeridian wrap
-        const x = ((xRaw % W) + W) % W;
-        const pixLng = (x + 0.5) / pxPerDegX - 180;
-        let dLng = pixLng - lng;
-        if (dLng > 180) dLng -= 360;
-        else if (dLng < -180) dLng += 360;
-
-        const dLngScaled = dLng * rowCos;
-        const distSq = dLatSq + dLngScaled * dLngScaled;
-        if (distSq > cutoffSq) continue;
-
-        const idx = rowOffset + x;
-        const plumeVal = Math.exp(-distSq * inv2PlumeSq) * plumeWeight;
-        plumeAcc[idx] += plumeVal;
-
-        if (distSq < sigmaCoreDeg * sigmaCoreDeg * 12) {
-          const coreVal = Math.exp(-distSq * inv2CoreSq) * coreWeight;
-          coreAcc[idx] += coreVal;
-
-          if (style.pulseMask > 0) {
-            const pVal = Math.exp(-distSq * inv2CoreSq * 0.7) * style.pulseMask;
-            if (pVal > pulseAcc[idx]) pulseAcc[idx] = pVal;
-          }
-        }
-
-        if (style.severity > peakAcc[idx] && plumeVal > 0.03) {
-          peakAcc[idx] = Math.max(peakAcc[idx], style.severity * Math.min(1, plumeVal * 3.5));
-        }
-      }
-    }
-  }
-
-  // Pack with exponential soft saturation (prevents harsh clipping & flat blobs
-  // while letting dense wildfire clusters organically intensify).
-  const data = new Uint8Array(totalPixels * 4);
-  for (let i = 0; i < totalPixels; i++) {
-    const p = 1 - Math.exp(-plumeAcc[i] * 0.92);
-    const c = 1 - Math.exp(-coreAcc[i] * 1.18);
-    const b = Math.min(1, pulseAcc[i]);
-    const a = Math.min(1, peakAcc[i]);
-
-    const o = i * 4;
-    data[o] = Math.round(p * 255);
-    data[o + 1] = Math.round(c * 255);
-    data[o + 2] = Math.round(b * 255);
-    data[o + 3] = Math.round(a * 255);
-  }
-
-  const tex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.magFilter = THREE.LinearFilter;
-  tex.minFilter = THREE.LinearFilter;
-  tex.generateMipmaps = false;
-  tex.flipY = false;
-  tex.needsUpdate = true;
-  return tex;
+interface ThermalInstanceSet {
+  mesh: THREE.InstancedMesh;
+  material: THREE.ShaderMaterial;
+  dispose: () => void;
 }
 
 /**
- * Creates a surface-embedded GPU spherical thermal visualization shell.
- * Samples the multi-channel thermal field with seamless 3D domain-warped fBM
- * noise (zero UV seams, zero geometric extrusion, crisp terrain underneath).
+ * Builds localized, surface-conforming spherical thermal footprints using a
+ * single GPU-instanced ShaderMaterial.
+ *
+ * Why this replaces the previous global 2048x1024 equirectangular texture:
+ * - Zero artificial continent-wide merging (each fire has a localized,
+ *   geographically adaptive angular radius: ~0.95°–1.92° outer zero-fade,
+ *   visible core ~0.25°–0.75°).
+ * - Infinite analytical resolution at any zoom level (no blurry texels).
+ * - True spherical projection matching three-globe's polar2Cartesian().
+ * - Keeps FRP intensity and local spatial density conceptually distinct:
+ *   intensity controls core temperature/color; density only subtly enriches
+ *   the outer deep-crimson halo of genuine clusters.
+ * - Zero wasted ocean memory and proper Three.js disposal on updates/unmount.
  */
-function buildThermalShaderMesh(
+function buildLocalizedThermalLayer(
   globeRadius: number,
-  fieldTexture: THREE.DataTexture
-): {
-  mesh: THREE.Mesh;
-  material: THREE.ShaderMaterial;
-  dispose: () => void;
-} {
-  // Flush with planetary curvature (0.22% radius offset prevents z-fighting)
-  const geometry = new THREE.SphereGeometry(globeRadius * 1.0022, 96, 64);
+  fires: FireEvent[]
+): ThermalInstanceSet {
+  // Sort ascending so lower-intensity halos render beneath crisp higher-FRP cores
+  const sorted = [...fires]
+    .filter((f) => Number.isFinite(f.coordinates[0]) && Number.isFinite(f.coordinates[1]))
+    .sort((a, b) => a.frp - b.frp);
+
+  const count = sorted.length;
+
+  // Subdivided unit quad mapped onto an exact spherical tangent cap in vertex shader
+  const geometry = new THREE.PlaneGeometry(2, 2, 10, 10);
+
+  const aGeo = new Float32Array(count * 2); // [latRad, lngRad]
+  const aParams = new Float32Array(count * 4); // [angularRadiusRad, severity, pulseStrength, seed]
+  const aDensity = new Float32Array(count); // [0..1 local cluster density, distinct from FRP]
+
+  // Fast local density & nearest-neighbor spatial lookup (bucketed for large datasets)
+  const useBucket = count > 250;
+  const BUCKET_DEG = 4;
+  const buckets = useBucket ? new Map<string, number[]>() : null;
+  if (buckets) {
+    for (let i = 0; i < count; i++) {
+      const by = Math.floor((sorted[i].coordinates[0] + 90) / BUCKET_DEG);
+      const bx = Math.floor((sorted[i].coordinates[1] + 180) / BUCKET_DEG);
+      const key = `${bx},${by}`;
+      let list = buckets.get(key);
+      if (!list) {
+        list = [];
+        buckets.set(key, list);
+      }
+      list.push(i);
+    }
+  }
+
+  const maxGridX = Math.ceil(360 / BUCKET_DEG);
+  const toRad = Math.PI / 180;
+
+  for (let i = 0; i < count; i++) {
+    const fire = sorted[i];
+    const [lat, lng] = fire.coordinates;
+    const style = INTENSITY_STYLE[fire.intensity];
+    const frp = Math.max(fire.frp, 1);
+    const frpNorm = Math.min(Math.log1p(frp) / Math.log1p(12000), 1.0);
+
+    // Measure true spherical proximity to other detections
+    let neighbors = 0;
+    let nearestDeg = 999;
+
+    const visitNeighbor = (j: number) => {
+      if (j === i) return;
+      const other = sorted[j];
+      const d = greatCircleDeg(lat, lng, other.coordinates[0], other.coordinates[1]);
+      if (d < nearestDeg) nearestDeg = d;
+      if (d < 3.2) neighbors += 1;
+    };
+
+    if (buckets) {
+      const by = Math.floor((lat + 90) / BUCKET_DEG);
+      const bx = Math.floor((lng + 180) / BUCKET_DEG);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const wx = ((bx + dx) % maxGridX + maxGridX) % maxGridX;
+          const list = buckets.get(`${wx},${by + dy}`);
+          if (list) {
+            for (let k = 0; k < list.length; k++) visitNeighbor(list[k]);
+          }
+        }
+      }
+    } else {
+      for (let j = 0; j < count; j++) visitNeighbor(j);
+    }
+
+    // Conceptually separate: density tracks spatial clustering (0..1), NOT fire severity
+    const density = Math.min(neighbors / 7, 1.0);
+
+    // Geographically localized outer zero-fade radius (degrees):
+    // Visible region is ~45-55% of this outer fade limit so distant clusters never merge.
+    const baseRadiusDeg =
+      fire.intensity === 'extreme'
+        ? 1.55 + frpNorm * 0.35
+        : fire.intensity === 'high'
+          ? 1.24 + frpNorm * 0.30
+          : fire.intensity === 'medium'
+            ? 0.98 + frpNorm * 0.24
+            : 0.78 + frpNorm * 0.18;
+
+    // Adaptively tighten slightly in tight clusters so individual fires stay distinct
+    const tightFactor =
+      nearestDeg < 1.8 ? 0.76 + 0.24 * Math.max(0, nearestDeg / 1.8) : 1.0;
+    const radiusRad = baseRadiusDeg * tightFactor * toRad;
+
+    // Deterministic severity driven purely by real intensity + FRP
+    const severity = Math.min(1.0, style.severity * 0.65 + frpNorm * 0.40);
+    const seed = ((i * 1.6180339 + Math.abs(lat) * 0.37 + Math.abs(lng) * 0.71) % 100);
+
+    aGeo[i * 2] = lat * toRad;
+    aGeo[i * 2 + 1] = lng * toRad;
+    aParams[i * 4] = radiusRad;
+    aParams[i * 4 + 1] = severity;
+    aParams[i * 4 + 2] = style.pulseMask;
+    aParams[i * 4 + 3] = seed;
+    aDensity[i] = density;
+  }
+
+  geometry.setAttribute('aGeo', new THREE.InstancedBufferAttribute(aGeo, 2));
+  geometry.setAttribute('aParams', new THREE.InstancedBufferAttribute(aParams, 4));
+  geometry.setAttribute('aDensity', new THREE.InstancedBufferAttribute(aDensity, 1));
 
   const material = new THREE.ShaderMaterial({
     uniforms: {
-      uField: { value: fieldTexture },
+      uGlobeRadius: { value: globeRadius },
       uTime: { value: 0 },
       uNightMode: { value: 0 },
-      uOpacity: { value: 1 },
     },
     vertexShader: `
-      varying vec3 vDir;
+      attribute vec2 aGeo;
+      attribute vec4 aParams;
+      attribute float aDensity;
+
+      uniform float uGlobeRadius;
+
+      varying vec2 vLocal;
+      varying vec4 vParams;
+      varying float vDensity;
+
       void main() {
-        vDir = normalize(position);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        float lat = aGeo.x;
+        float lng = aGeo.y;
+        float angRadius = aParams.x;
+
+        // Exact orthonormal tangent frame matching three-globe polar2Cartesian(lat, lng)
+        float cosLat = cos(lat);
+        float sinLat = sin(lat);
+        float cosLng = cos(lng);
+        float sinLng = sin(lng);
+
+        vec3 normal = vec3(cosLat * sinLng, sinLat, cosLat * cosLng);
+        vec3 east   = vec3(cosLng, 0.0, -sinLng);
+        vec3 north  = vec3(-sinLat * sinLng, cosLat, -sinLat * cosLng);
+
+        // Project flat grid point onto exact great-circle spherical cap
+        vec2 offset = position.xy * angRadius;
+        float dist = length(offset);
+        vec3 dir;
+        if (dist < 1e-6) {
+          dir = normal;
+        } else {
+          vec3 tangentDir = (east * offset.x + north * offset.y) / dist;
+          dir = normal * cos(dist) + tangentDir * sin(dist);
+        }
+
+        // Flush with Earth curvature (0.20% radius offset prevents z-fighting)
+        vec3 spherePos = dir * (uGlobeRadius * 1.0020);
+
+        vLocal = position.xy;
+        vParams = aParams;
+        vDensity = aDensity;
+
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(spherePos, 1.0);
       }
     `,
     fragmentShader: `
-      #define PI 3.14159265359
-
-      uniform sampler2D uField;
       uniform float uTime;
       uniform float uNightMode;
-      uniform float uOpacity;
 
-      varying vec3 vDir;
+      varying vec2 vLocal;
+      varying vec4 vParams;
+      varying float vDensity;
 
-      // Fast seamless 3D value noise (no seams across poles or antimeridian)
-      float hash31(vec3 p) {
-        p = fract(p * vec3(443.897, 441.423, 437.195));
-        p += dot(p, p.yzx + 19.19);
-        return fract((p.x + p.y) * p.z);
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
       }
 
-      float noise3(vec3 p) {
-        vec3 i = floor(p);
-        vec3 f = fract(p);
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
         f = f * f * (3.0 - 2.0 * f);
-
-        float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
-        float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
-        float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
-        float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
-        float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
-        float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
-        float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
-        float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
-
-        float nx00 = mix(n000, n100, f.x);
-        float nx10 = mix(n010, n110, f.x);
-        float nx01 = mix(n001, n101, f.x);
-        float nx11 = mix(n011, n111, f.x);
-        float nxy0 = mix(nx00, nx10, f.y);
-        float nxy1 = mix(nx01, nx11, f.y);
-        return mix(nxy0, nxy1, f.z);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
-      float fbm(vec3 p) {
-        float v = 0.0;
-        float a = 0.5;
-        for (int i = 0; i < 3; i++) {
-          v += a * noise3(p);
-          p = p * 2.07 + vec3(11.3, 7.7, 5.1);
-          a *= 0.5;
-        }
-        return v;
-      }
+      // Restrained professional satellite thermal ramp:
+      // low: deep crimson/dark red -> medium: red-orange -> high: vivid orange/amber
+      // -> extreme: bright amber with a tiny restrained yellow-white core
+      vec3 thermalPalette(float t) {
+        vec3 deepCrimson = vec3(0.46, 0.04, 0.03);
+        vec3 darkRed     = vec3(0.72, 0.11, 0.03);
+        vec3 redOrange   = vec3(0.90, 0.27, 0.04);
+        vec3 vividAmber  = vec3(0.98, 0.58, 0.09);
+        vec3 brightAmber = vec3(1.00, 0.78, 0.28);
+        vec3 warmCore    = vec3(1.00, 0.92, 0.66);
 
-      // Exact inverse of three-globe polar2Cartesian(lat, lng):
-      //   x = cos(lat)*sin(lng), y = sin(lat), z = cos(lat)*cos(lng)
-      vec2 dirToFieldUv(vec3 d) {
-        vec3 n = normalize(d);
-        float lat = asin(clamp(n.y, -1.0, 1.0));
-        float lng = atan(n.x, n.z);
-        return vec2(lng / (2.0 * PI) + 0.5, lat / PI + 0.5);
-      }
-
-      // Monotonic blackbody thermal radiance ramp (zero dark banding):
-      // transparent deep red-amber edge -> orange -> golden yellow -> yellow-white core
-      vec3 thermalRamp(float t) {
-        vec3 c0 = vec3(0.58, 0.09, 0.04); // faint deep crimson-amber outer glow
-        vec3 c1 = vec3(0.84, 0.22, 0.04); // warm burnt red-orange
-        vec3 c2 = vec3(0.97, 0.42, 0.06); // bright fiery orange
-        vec3 c3 = vec3(1.00, 0.66, 0.13); // golden orange
-        vec3 c4 = vec3(1.00, 0.85, 0.38); // incandescent golden yellow
-        vec3 c5 = vec3(1.00, 0.97, 0.86); // concentrated yellow-white core
-
-        vec3 col = mix(c0, c1, smoothstep(0.00, 0.24, t));
-        col = mix(col, c2, smoothstep(0.22, 0.48, t));
-        col = mix(col, c3, smoothstep(0.46, 0.68, t));
-        col = mix(col, c4, smoothstep(0.66, 0.86, t));
-        col = mix(col, c5, smoothstep(0.84, 1.00, t));
+        vec3 col = mix(deepCrimson, darkRed, smoothstep(0.00, 0.28, t));
+        col = mix(col, redOrange, smoothstep(0.24, 0.56, t));
+        col = mix(col, vividAmber, smoothstep(0.52, 0.78, t));
+        col = mix(col, brightAmber, smoothstep(0.76, 0.92, t));
+        col = mix(col, warmCore, smoothstep(0.90, 1.00, t));
         return col;
       }
 
       void main() {
-        vec3 dir = normalize(vDir);
-        vec2 baseUv = dirToFieldUv(dir);
-        vec4 baseField = texture2D(uField, baseUv);
+        float r = length(vLocal);
+        if (r >= 1.0) discard;
 
-        // Seamless 3D domain warp for organic, wind-drift-like outer edges.
-        // Warp shrinks smoothly to 0 inside intense cores so GPS position stays exact.
-        float coreLock = smoothstep(0.05, 0.50, baseField.g);
-        vec3 warpSample = vec3(
-          fbm(dir * 16.0 + vec3(2.3, -1.7, 4.1)) - 0.5,
-          fbm(dir * 16.0 + vec3(-5.1, 3.4, 1.9)) - 0.5,
-          fbm(dir * 16.0 + vec3(3.7, 6.2, -2.9)) - 0.5
-        );
-        float warpStrength = (1.0 - coreLock) * 0.022;
-        vec3 warpedDir = normalize(dir + warpSample * warpStrength);
-        vec4 warpedField = texture2D(uField, dirToFieldUv(warpedDir));
+        float severity = vParams.y;
+        float pulseMask = vParams.z;
+        float seed = vParams.w;
 
-        // Fast reject after warp so outer organic tendrils are never clipped
-        if (warpedField.r < 0.015 && baseField.g < 0.015) {
-          discard;
-        }
+        // Subtle organic irregularity strictly in outer halo (keeps GPS core pinned)
+        float n = noise2(vLocal * 3.2 + seed) * 0.65 + noise2(vLocal * 6.4 - seed * 0.7) * 0.35;
+        float outerMask = smoothstep(0.18, 0.75, r);
+        float rOrganic = r + (n - 0.5) * 0.16 * outerMask;
+        rOrganic = max(0.0, rOrganic);
 
-        // Subtle high-frequency edge breakup so outer thermal contours stay irregular
-        float edgeBreak = fbm(dir * 34.0 + vec3(0.0, uTime * 0.03, 0.0));
-        float plume = warpedField.r * mix(0.66, 1.22, edgeBreak);
-        float core = baseField.g;
-        float pulseMask = baseField.b;
-        float peakSev = max(baseField.a, warpedField.a);
+        // Restrained thermal scintillation exclusively on high/extreme cores
+        float shimmer = 1.0 + sin(uTime * 1.45 + seed * 1.9) * 0.055 * pulseMask;
 
-        // Restrained thermal scintillation exclusively on high/extreme active hotspots
-        float phase = dot(dir, vec3(47.3, 63.1, 31.7));
-        float pulse = 1.0 + sin(uTime * 1.6 + phase) * 0.085 * pulseMask
-                          + sin(uTime * 2.9 + phase * 1.7) * 0.035 * pulseMask;
+        // Dual Gaussian thermal falloff: soft outer halo + crisp compact core
+        float haloShape = exp(-rOrganic * rOrganic * 5.8) * smoothstep(0.96, 0.24, r);
+        float coreShape = exp(-r * r * 44.0) * smoothstep(0.46, 0.0, r);
 
-        // Blend broad cluster plume + tight incandescent epicenter
-        float combined = max(
-          plume * (0.50 + peakSev * 0.28),
-          core * (0.85 + peakSev * 0.35)
-        );
-        combined *= mix(1.0, pulse, smoothstep(0.25, 0.85, core));
-        float t = clamp(combined, 0.0, 1.0);
+        // Keep intensity & density conceptually distinct:
+        // - severity (FRP) drives core brightness & palette position
+        // - density only subtly enriches the outer deep-crimson halo of true clusters
+        float haloEnergy = haloShape * (0.30 + severity * 0.26 + vDensity * 0.10);
+        float coreEnergy = coreShape * (0.42 + severity * 0.58) * shimmer;
 
-        // Smooth edge feathering — keeps underlying Blue Marble terrain crisp
-        float alphaPlume = smoothstep(0.04, 0.60, t) * mix(0.62, 0.84, uNightMode);
-        float alphaCore = smoothstep(0.16, 0.76, core) * 0.96;
-        float alpha = clamp(max(alphaPlume, alphaCore), 0.0, 0.97) * uOpacity;
-
-        if (alpha < 0.008) {
-          discard;
-        }
-
-        // Core gets extra blackbody radiance so extreme hotspots show bright yellow-white centers
-        float colorCoord = clamp(
-          max(t * 0.74, core * (0.76 + peakSev * 0.30)),
+        // Temperature coordinate for color ramp (low fires stay dark red/crimson,
+        // medium reach red-orange, high reach vivid amber, ONLY extreme reaches small warm core)
+        float tempCoord = clamp(
+          max(
+            haloShape * (0.14 + severity * 0.42),
+            coreShape * (0.32 + severity * 0.68)
+          ),
           0.0,
           1.0
         );
-        vec3 color = thermalRamp(colorCoord);
 
-        // Subtle luminous boost on dark night surface & active hotspot cores
-        float nightBoost = mix(1.06, 1.30, uNightMode);
-        float coreBoost = 1.0 + smoothstep(0.45, 1.0, core) * 0.28 * pulse;
-        color *= nightBoost * coreBoost;
+        vec3 color = thermalPalette(tempCoord);
+
+        // Carefully controlled opacity keeps continents, forests & deserts crisp beneath
+        float modeScale = mix(0.84, 1.06, uNightMode);
+        float alpha = clamp((haloEnergy * 0.68 + coreEnergy * 0.88) * modeScale, 0.0, 0.90);
+
+        if (alpha < 0.008) discard;
+
+        // Subtle radiance lift in Night mode only (no blinding white wash in Natural mode)
+        color *= mix(0.98, 1.14, uNightMode);
 
         gl_FragColor = vec4(color, alpha);
       }
@@ -401,11 +390,22 @@ function buildThermalShaderMesh(
     depthWrite: false,
     depthTest: true,
     blending: THREE.NormalBlending,
+    side: THREE.FrontSide,
   });
 
-  const mesh = new THREE.Mesh(geometry, material);
+  const mesh = new THREE.InstancedMesh(geometry, material, Math.max(count, 1));
+  mesh.count = count;
   mesh.name = 'dodoco-thermal-heatmap';
   mesh.renderOrder = 3;
+  // Instances are displaced onto the full globe sphere in the vertex shader
+  mesh.frustumCulled = false;
+
+  // Identity instance matrices (all placement is done in vertex shader from aGeo)
+  const identity = new THREE.Matrix4();
+  for (let i = 0; i < count; i++) {
+    mesh.setMatrixAt(i, identity);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
 
   return {
     mesh,
@@ -530,7 +530,7 @@ const EarthGlobeCanvas = ({ fires, onFireSelect, isLoading }: EarthGlobeCanvasPr
   const containerRef = useRef<HTMLDivElement>(null);
   const globeRef = useRef<GlobeMethods | undefined>(undefined);
   const thermalMatRef = useRef<THREE.ShaderMaterial | null>(null);
-  const thermalMeshRef = useRef<THREE.Mesh | null>(null);
+  const thermalSetRef = useRef<ThermalInstanceSet | null>(null);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
   const [globeReady, setGlobeReady] = useState(false);
 
@@ -545,15 +545,6 @@ const EarthGlobeCanvas = ({ fires, onFireSelect, isLoading }: EarthGlobeCanvasPr
   const [contextLost, setContextLost] = useState(false);
 
   const isLive = fires.length > 0 && fires[0].id.startsWith('firms-');
-
-  // Build multi-channel GPU thermal field texture once per fire dataset update
-  const thermalTexture = useMemo(() => buildThermalFieldTexture(fires), [fires]);
-
-  useEffect(() => {
-    return () => {
-      thermalTexture.dispose();
-    };
-  }, [thermalTexture]);
 
   // High-resolution local NASA Earth textures
   const earthTextures = useMemo(() => {
@@ -689,17 +680,13 @@ const EarthGlobeCanvas = ({ fires, onFireSelect, isLoading }: EarthGlobeCanvasPr
     canvas.addEventListener('webglcontextlost', onContextLost, false);
     canvas.addEventListener('webglcontextrestored', onContextRestored, false);
 
-    // Scene atmosphere, starfield & surface-embedded GPU thermal layer
+    // Scene atmosphere & starfield
     const radius = globe.getGlobeRadius();
     const starfield = buildStarfield();
     const halo = buildFresnelHalo(radius);
-    const thermal = buildThermalShaderMesh(radius, thermalTexture);
-    thermalMatRef.current = thermal.material;
-    thermalMeshRef.current = thermal.mesh;
 
     scene.add(starfield.points);
     scene.add(halo.mesh);
-    scene.add(thermal.mesh);
 
     // Restrained GPU-only animation loop (1 float uniform update per frame)
     const prefersReducedMotion =
@@ -724,28 +711,55 @@ const EarthGlobeCanvas = ({ fires, onFireSelect, isLoading }: EarthGlobeCanvasPr
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       scene.remove(starfield.points);
       scene.remove(halo.mesh);
-      scene.remove(thermal.mesh);
-      thermalMatRef.current = null;
-      thermalMeshRef.current = null;
       starfield.dispose();
       halo.dispose();
-      thermal.dispose();
     };
-    // thermalTexture is synced separately in the effect below to avoid rebuilding scene meshes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [globeReady, earthTextures]);
 
-  // Swap field texture & visibility without recreating shader mesh or scene objects
+  // Rebuild instanced localized thermal layer only when fire data changes (disposes old GPU buffers)
   useEffect(() => {
-    const mat = thermalMatRef.current;
-    if (!mat) return;
-    mat.uniforms.uField.value = thermalTexture;
-    mat.uniforms.uOpacity.value = showHeatmap ? 1.0 : 0.0;
-    mat.uniforms.uNightMode.value = surface === 'night' ? 1.0 : 0.0;
-    if (thermalMeshRef.current) {
-      thermalMeshRef.current.visible = showHeatmap;
+    if (!globeReady || !globeRef.current) return;
+    const scene = globeRef.current.scene();
+    const radius = globeRef.current.getGlobeRadius();
+
+    if (thermalSetRef.current) {
+      scene.remove(thermalSetRef.current.mesh);
+      thermalSetRef.current.dispose();
+      thermalSetRef.current = null;
+      thermalMatRef.current = null;
     }
-  }, [thermalTexture, showHeatmap, surface, globeReady]);
+
+    if (fires.length === 0) return;
+
+    const layer = buildLocalizedThermalLayer(radius, fires);
+    layer.material.uniforms.uNightMode.value = surface === 'night' ? 1.0 : 0.0;
+    layer.mesh.visible = showHeatmap;
+
+    thermalSetRef.current = layer;
+    thermalMatRef.current = layer.material;
+    scene.add(layer.mesh);
+
+    return () => {
+      scene.remove(layer.mesh);
+      layer.dispose();
+      if (thermalSetRef.current === layer) {
+        thermalSetRef.current = null;
+        thermalMatRef.current = null;
+      }
+    };
+    // showHeatmap & surface sync separately without reallocating GPU buffers
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [globeReady, fires]);
+
+  // Toggle visibility & surface radiance mode without rebuilding GPU geometry
+  useEffect(() => {
+    if (thermalMatRef.current) {
+      thermalMatRef.current.uniforms.uNightMode.value = surface === 'night' ? 1.0 : 0.0;
+    }
+    if (thermalSetRef.current) {
+      thermalSetRef.current.mesh.visible = showHeatmap;
+    }
+  }, [showHeatmap, surface]);
 
   // Keep auto-rotation in sync (pause while hovering a marker for effortless clicking)
   useEffect(() => {
@@ -820,14 +834,16 @@ const EarthGlobeCanvas = ({ fires, onFireSelect, isLoading }: EarthGlobeCanvasPr
           pointLng={(d) => (d as FireEvent).coordinates[1]}
           pointColor={(d) => {
             const f = d as FireEvent;
-            return hoveredFire?.id === f.id
-              ? '#ffffff'
-              : INTENSITY_STYLE[f.intensity].coreHex;
+            if (hoveredFire?.id === f.id) return '#ffffff';
+            if (f.intensity === 'extreme') return '#f5c45e';
+            if (f.intensity === 'high') return '#ea6a1a';
+            if (f.intensity === 'medium') return '#c83e14';
+            return '#991b1b';
           }}
           pointRadius={(d) => {
             const f = d as FireEvent;
-            const base = 0.16 + Math.min(Math.log1p(Math.max(f.frp, 1)) / 28, 0.2);
-            return hoveredFire?.id === f.id ? base * 1.9 : base;
+            const base = 0.12 + Math.min(Math.log1p(Math.max(f.frp, 1)) / 36, 0.16);
+            return hoveredFire?.id === f.id ? base * 2.1 : base;
           }}
           pointAltitude={0.0028}
           pointResolution={10}
